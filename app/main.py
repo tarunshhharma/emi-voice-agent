@@ -12,6 +12,7 @@ from openai import OpenAI
 
 from app import demo_gate
 from app.db.models import SessionLocal
+from app.demo_borrowers import demo_borrower, demo_choices, who
 from app.pipeline import audio, vad
 from app.pipeline.call import CallAgent, CallBlocked
 from app.pipeline.session import VoiceSession
@@ -50,6 +51,12 @@ def health():
 @app.get("/")
 def browser_client():
     return FileResponse(ROOT / "client" / "index.html")
+
+
+@app.get("/demo-borrower")
+def show_demo_borrower(loan: int = 1):  # plain def: FastAPI runs it in a thread, so SQLite can't block the event loop
+    with SessionLocal() as db:
+        return {"borrower": demo_borrower(db, loan), "choices": demo_choices(db)}
 
 
 def _log_task_failure(task: asyncio.Task) -> None:
@@ -102,9 +109,8 @@ async def _run_call(ws: WebSocket, db) -> None:
     if agent.off_hours_bypassed:  # say so openly: the guardrail exists, this demo skips it
         await ws.send_json({"type": "notice", "text": "Demo mode: the 8 am–7 pm IST calling-hours rule is bypassed "
                                                      "so you can try it at any time."})
-    b = agent.borrower
     # Synthetic data, shown only in the browser so you know what to say (never logged).
-    await ws.send_json({"type": "dev", "text": f"{b.name}, DOB {b.dob:%d-%m-%Y}, phone ends {b.phone[-4:]}"})
+    await ws.send_json({"type": "dev", "text": who(agent.borrower)})
     try:
         stt = make_stt()  # Sarvam by default; STT_PROVIDER=deepgram in .env to switch
         await stt.connect()

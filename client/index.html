@@ -23,6 +23,8 @@
   .hint { color: var(--muted); font-size: 0.9rem; }
   .voice { display: inline-block; padding: 0 0.5rem; border-radius: 99px; border: 1px solid var(--line); color: var(--muted); }
   .voice.on { border-color: var(--accent); color: var(--accent); }
+  a { color: var(--accent); }
+  p { margin: 0; }
   .partial { color: var(--muted); font-style: italic; min-height: 1.5em; margin: 0; }
   ol.finals { margin: 0; padding-left: 1.4rem; display: grid; gap: 0.3rem; }
   ol.finals small { color: var(--muted); font-variant-numeric: tabular-nums; }
@@ -32,9 +34,15 @@
 <body>
 <main>
   <h1>Live call</h1>
-  <p class="hint">Priya calls the borrower below (add <code>?loan=5</code> to the URL for another). Answer in Hindi, English or Hinglish. You can interrupt her by talking over her. Use headphones, or the mic hears Priya too. Your audio is saved in <code>recordings/</code> when you end the call.</p>
+  <p class="hint">Priya, an AI agent, calls the borrower below about their EMI. You play the borrower: when she asks, say their full name and date of birth, or the last 4 digits of their phone. Answer in Hindi, English or Hinglish. You can interrupt her by talking over her. Use headphones, or the mic hears Priya too. Your audio is saved in <code>recordings/</code> when you end the call.</p>
   <p id="notice" class="hint" hidden></p>
   <label class="hint" for="code">Access code (public demo only): <input id="code" type="password" autocomplete="off" size="12"></label>
+  <dl>
+    <dt>Borrower</dt><dd id="dev">–</dd>
+    <dt>Situation</dt><dd id="situation">–</dd>
+    <dt id="tryLabel" hidden>Try this</dt><dd id="try" hidden></dd>
+  </dl>
+  <p id="others" class="hint" hidden>Play someone else: </p>
   <button id="toggle">Start call</button>
   <div class="meter" aria-label="Mic level"><div id="level"></div></div>
   <dl>
@@ -42,7 +50,6 @@
     <dt>Browser rate</dt><dd id="rate">–</dd>
     <dt>Frames sent</dt><dd id="sent">0</dd>
     <dt>Voice</dt><dd><span id="voice" class="voice">silent</span></dd>
-    <dt>Borrower</dt><dd id="dev">–</dd>
   </dl>
   <p id="partial" class="partial" aria-live="polite"></p>
   <ol id="finals" class="finals"></ol>
@@ -86,6 +93,35 @@ registerProcessor("pcm16-frames", Pcm16Frames);
 
 const $ = (id) => document.getElementById(id);
 $("code").value = new URLSearchParams(location.search).get("code") || "";  // ?code=... lets a shared link skip typing it
+const loan = new URLSearchParams(location.search).get("loan") || "1";  // ?loan=47 picks the borrower
+
+// Show who this link plays before the call starts, and link to the other sample borrowers.
+async function showBorrower() {
+  const res = await fetch(`/demo-borrower?loan=${encodeURIComponent(loan)}`);
+  if (!res.ok) return;  // calls still work without it
+  const { borrower, choices } = await res.json();
+  $("dev").textContent = borrower ? borrower.who : `No borrower number ${loan}. Pick one below.`;
+  if (borrower) $("situation").textContent = borrower.situation;
+  if (borrower?.try) {
+    $("try").textContent = borrower.try;
+    $("try").hidden = $("tryLabel").hidden = false;
+  }
+  const others = choices.filter((c) => String(c.loan) !== loan);
+  others.forEach((c, i) => {
+    const a = document.createElement("a");
+    a.textContent = `${c.name} (${c.language})`;
+    a.href = `?loan=${c.loan}`;
+    // Carry the access code along, typed or from the link, so nobody has to enter it twice.
+    a.addEventListener("click", () => {
+      const code = $("code").value.trim();
+      if (code) a.href = `?loan=${c.loan}&code=${encodeURIComponent(code)}`;
+    });
+    $("others").append(i ? " · " : "", a);
+  });
+  $("others").hidden = others.length === 0;
+}
+showBorrower().catch(() => {});
+
 let ws, stream, ctx, out, sent = 0;
 let serverError = null;  // the last error the server sent, shown after the socket closes
 // Priya's audio plays in its own AudioContext (out), separate from the mic's (ctx), so it can
@@ -147,7 +183,6 @@ async function start() {
   out = new AudioContext();
   playAt = 0;
   const scheme = location.protocol === "https:" ? "wss" : "ws";
-  const loan = new URLSearchParams(location.search).get("loan") || "1";  // ?loan=5 calls another borrower
   const code = $("code").value.trim();  // only needed on the public demo
   ws = new WebSocket(`${scheme}://${location.host}/ws/browser?loan=${encodeURIComponent(loan)}&code=${encodeURIComponent(code)}`);
   ws.binaryType = "arraybuffer";
