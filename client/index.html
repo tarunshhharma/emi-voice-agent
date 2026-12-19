@@ -85,6 +85,7 @@ registerProcessor("pcm16-frames", Pcm16Frames);
 `;
 
 const $ = (id) => document.getElementById(id);
+$("code").value = new URLSearchParams(location.search).get("code") || "";  // ?code=... lets a shared link skip typing it
 let ws, stream, ctx, out, sent = 0;
 let serverError = null;  // the last error the server sent, shown after the socket closes
 // Priya's audio plays in its own AudioContext (out), separate from the mic's (ctx), so it can
