@@ -10,6 +10,7 @@ Every turn's stage latencies are timed (metrics.TurnTimer) and saved with the tu
 """
 import asyncio
 import logging
+import random
 import time
 from collections import deque
 from collections.abc import AsyncIterator
@@ -33,7 +34,7 @@ BACKCHANNEL_WORDS = {
 ANSWER_WINDOW_S = 1.0  # a "haan" in her last second of audio is probably the answer to her question
 HOLD_TIMEOUT_S = 3.0  # caller stopped but no final transcript came: resume anyway
 PCM_BYTES_PER_SECOND = 32_000  # 16 kHz x 2 bytes
-# A filler line (agent.filler_line, in the borrower's language) is said the moment the model
+# A filler line (agent.filler_lines, in the borrower's language) is said the moment the model
 # starts a tool call, to cover the silence of the round trip. Each line is synthesized once
 # per server process and replayed, so it starts with no TTS wait.
 NO_FILLER_TOOLS = {"end_call"}  # "one second, let me check" before hanging up would be odd
@@ -82,6 +83,9 @@ class VoiceSession:
         self.timer = TurnTimer()  # the reply being produced now
         self.said: list[str] = []  # sentences of that reply sent to TTS (what the caller could hear)
         self.filler_task: asyncio.Task | None = None
+        # This call's filler lines, next one first. Shuffled, so calls don't all sound the same.
+        self.fillers = random.sample(agent.filler_lines, len(agent.filler_lines)) if agent else []
+        self.prepare_task: asyncio.Task | None = None  # kept here, or asyncio may garbage-collect it
         # Pause-then-decide state
         self.held = False  # playback paused while we find out what the caller is saying
         self.paused_at = 0.0
@@ -223,11 +227,11 @@ class VoiceSession:
         # no barge-in until it has finished playing. What the caller says meanwhile is queued.
         self.no_barge_in_until = float("inf")
         self.timer, self.said = TurnTimer(), []
-        prepare = asyncio.create_task(self.prepare_filler())  # in parallel with the opening
+        # In the background, starting with the opening: the caller never waits for it.
+        self.prepare_task = asyncio.create_task(self.prepare_fillers())
         await self.speak(from_list([self.agent.first_line]))
         self.no_barge_in_until = self.playing_until
         await self.record(None, interrupted=False)
-        await prepare
         while True:
             text, self.timer = await self.user_turns.get()
             replaces_previous = self.continuation_text is not None
@@ -264,23 +268,32 @@ class VoiceSession:
         except Exception as e:  # metrics must never break the call
             log.warning("could not save turn: %r", e)
 
-    async def prepare_filler(self) -> None:
-        line = self.agent.filler_line
-        if line in _filler_pcm:
-            return
-        try:
-            _filler_pcm[line] = b"".join([chunk async for chunk in self.tts.stream(from_list([line]))])
-        except Exception as e:  # no filler is fine: the caller just waits in silence as before
-            log.warning("could not prepare filler: %r", e)
+    async def prepare_fillers(self) -> None:
+        """One at a time, so a call never holds more than one extra TTS connection."""
+        for line in list(self.fillers):
+            if line in _filler_pcm:
+                continue
+            try:
+                _filler_pcm[line] = b"".join([chunk async for chunk in self.tts.stream(from_list([line]))])
+            except Exception as e:  # fine without it: the other lines are used, or the caller waits in silence
+                log.warning("could not prepare filler: %r", e)
+
+    def next_filler(self) -> str | None:
+        """The ready line said longest ago in this call, so none repeats until all have been used."""
+        line = next((f for f in self.fillers if f in _filler_pcm), None)
+        if line is not None:
+            self.fillers.remove(line)
+            self.fillers.append(line)
+        return line
 
     def start_filler(self, tool: str) -> None:
         """The model started a tool call before saying anything this turn."""
-        if tool in NO_FILLER_TOOLS or self.agent.filler_line not in _filler_pcm or self.said:
+        if tool in NO_FILLER_TOOLS or self.said:
             return
-        self.filler_task = asyncio.ensure_future(self.play_filler())
+        if line := self.next_filler():
+            self.filler_task = asyncio.ensure_future(self.play_filler(line))
 
-    async def play_filler(self) -> None:
-        line = self.agent.filler_line
+    async def play_filler(self, line: str) -> None:
         pcm = _filler_pcm[line]
         self.said.append(line)
         await self.send_json({"type": "agent_text", "text": line, "first": True, "filler": True})

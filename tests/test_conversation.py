@@ -4,10 +4,11 @@ import threading
 
 import pytest
 
-from app.agent.prompts import filler_line
+from app.agent.prompts import filler_lines
 from app.pipeline.call import CallAgent, CallBlocked
 from app.pipeline.metrics import TurnTimer
 from app.pipeline.session import VoiceSession, from_list
+from app.pipeline.tts.sarvam import voice_for
 from tests.fakes import FakeClient, text_response, tool_response
 
 
@@ -25,7 +26,7 @@ class FakeAgent:
     """Blocking, like CallAgent: says its lines from a worker thread, one by one."""
 
     first_line = "Namaste, kya main Rahul ji se baat kar rahi hoon?"
-    filler_line = "Ek second, main check kar rahi hoon."
+    filler_lines = ["Ek second, main check kar rahi hoon."]
 
     def __init__(self, replies, end_after=None, fail_on=None):
         self.replies = replies  # caller text -> sentences to say
@@ -83,7 +84,7 @@ def test_converse_speaks_opening_then_each_turn_until_the_call_ends():
         await asyncio.wait_for(session.converse(), 5)
 
     asyncio.run(run())
-    spoken = [s.strip() for s in tts.heard if s != agent.filler_line]  # the filler is pre-synthesized too
+    spoken = [s.strip() for s in tts.heard if s not in agent.filler_lines]  # the filler is pre-synthesized too
     assert spoken == [agent.first_line, "Dhanyavaad.", "Shukriya, namaste."]
     assert sent[-1] == {"type": "ended"}
 
@@ -274,7 +275,8 @@ class ToolAgent(FakeAgent):
 
 
 def run_one_turn(agent):
-    session_module._filler_pcm[agent.filler_line] = b"\x00\x00" * 1600  # pretend the filler was prepared (0.1 s)
+    for line in agent.filler_lines:
+        session_module._filler_pcm[line] = b"\x00\x00" * 1600  # pretend the filler was prepared (0.1 s)
     session, sent = voice_session(agent, range(0))
     session.timer = TurnTimer(caller_stopped=time.monotonic())
     asyncio.run(session.respond("Rahul Sharma, 14 May 1990"))
@@ -284,19 +286,59 @@ def run_one_turn(agent):
 
 def test_filler_plays_when_a_tool_starts_before_anything_is_said():
     session, texts = run_one_turn(ToolAgent())
-    assert texts[0]["text"] == ToolAgent.filler_line and texts[0].get("filler")
+    assert texts[0]["text"] == ToolAgent.filler_lines[0] and texts[0].get("filler")
     assert texts[1]["text"] == "Dhanyavaad, aap verify ho gaye."
     d = session.timer.durations()
     assert d["filler_ms"] is not None and d["filler_ms"] < d["voice_to_voice_ms"]
-    assert session.said[0] == ToolAgent.filler_line  # saved as part of what the caller heard
+    assert session.said[0] == ToolAgent.filler_lines[0]  # saved as part of what the caller heard
 
 
 def test_filler_is_in_the_borrowers_language():
     english = ToolAgent()
-    english.filler_line = filler_line("en")
+    english.filler_lines = filler_lines("en")
     session, texts = run_one_turn(english)
-    assert texts[0]["text"] == "One second, let me check."
-    assert filler_line("hinglish") == "एक second, मैं check कर रही हूँ।"
+    assert texts[0]["text"] in filler_lines("en")
+    # The TTS picks the Hindi or English voice by script, so no line may be in the wrong one.
+    assert all(voice_for(line)[1] == "en-IN" for line in filler_lines("en"))
+    assert all(voice_for(line)[1] == "hi-IN" for line in filler_lines("hi") + filler_lines("hinglish"))
+
+
+def test_no_filler_repeats_until_all_have_been_used():
+    agent = ToolAgent()
+    agent.filler_lines = filler_lines("en")
+    n = len(agent.filler_lines)
+    for line in agent.filler_lines:
+        session_module._filler_pcm[line] = b"pcm"
+    session, _, _ = make_session(agent)
+    said = [session.next_filler() for _ in range(2 * n)]
+    assert sorted(said[:n]) == sorted(said[n:]) == sorted(agent.filler_lines)
+    assert all(a != b for a, b in zip(said, said[1:]))
+    assert agent.filler_lines == filler_lines("en")  # the shared list isn't reordered
+
+
+def test_only_fillers_with_audio_are_used():
+    agent = ToolAgent()
+    agent.filler_lines = ["ready", "still being synthesized"]
+    session, _, _ = make_session(agent)
+    assert session.next_filler() is None
+    session_module._filler_pcm["ready"] = b"pcm"
+    assert [session.next_filler(), session.next_filler()] == ["ready", "ready"]
+
+
+def test_one_failed_filler_does_not_stop_the_others():
+    class FlakyTTS(FakeTTS):
+        async def stream(self, sentences):
+            async for s in sentences:
+                if s == "bad":
+                    raise RuntimeError("tts down")
+                yield b"pcm"
+
+    agent = ToolAgent()
+    agent.filler_lines = ["bad", "good", "fine"]
+    session, _, _ = make_session(agent)
+    session.tts = FlakyTTS()
+    asyncio.run(session.prepare_fillers())
+    assert set(session_module._filler_pcm) == {"good", "fine"}
 
 
 def test_call_agent_takes_the_filler_from_the_borrowers_language(session):
@@ -305,7 +347,7 @@ def test_call_agent_takes_the_filler_from_the_borrowers_language(session):
     loan.borrower.preferred_language = "en"
     session.commit()
     agent = CallAgent(session, None, loan_id=1, allow_off_hours=True)
-    assert agent.filler_line == "One second, let me check."
+    assert agent.filler_lines == filler_lines("en")
 
 
 def test_no_filler_before_hanging_up():

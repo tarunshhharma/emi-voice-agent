@@ -97,9 +97,25 @@ def opening(borrower_name: str, language: str = "hinglish") -> str:
     )
 
 
-def filler_line(language: str = "hinglish") -> str:
-    """Said while a tool call runs. In the borrower's language like the opening: a fixed Hindi
-    filler was the only Hindi an English-speaking caller heard (found in a test call, 27 Oct)."""
-    if language == "en":
-        return "One second, let me check."
-    return "एक second, मैं check कर रही हूँ।"
+# Said while a tool call runs. Any line can come before any tool, so each must also fit after bad
+# news ("my job is gone"): no "great", no "sure", and nothing that claims a result.
+ENGLISH_FILLERS = [
+    "One second, let me check.",
+    "Just a moment, please.",
+    "Give me a second.",
+    "Let me take a look.",
+    "One moment, I'm checking.",
+]
+HINDI_FILLERS = [
+    "एक second, मैं check कर रही हूँ।",
+    "जी, एक moment दीजिए।",
+    "बस एक second, मैं देख रही हूँ।",
+    "एक minute, मैं देखती हूँ।",
+    "जी, मैं अभी check करती हूँ।",
+]
+
+
+def filler_lines(language: str = "hinglish") -> list[str]:
+    """In the borrower's language like the opening: a fixed Hindi filler was the only Hindi an
+    English-speaking caller heard (found in a test call, 27 Oct)."""
+    return ENGLISH_FILLERS if language == "en" else HINDI_FILLERS
